@@ -896,6 +896,87 @@ class TestCodexStreamCallbacks:
         assert response is fallback_response
         mock_fallback.assert_called_once_with({}, client=mock_client)
 
+    def test_codex_stream_typeerror_recovers_text_from_collected_deltas(self):
+        from run_agent import AIAgent
+
+        agent = AIAgent(
+            api_key="test-key",
+            base_url="https://openrouter.ai/api/v1",
+            model="test/model",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+        )
+        agent.api_mode = "codex_responses"
+        agent._interrupt_requested = False
+
+        class _StreamWithParserCrash:
+            def __enter__(self_inner):
+                return self_inner
+
+            def __exit__(self_inner, *_args):
+                return False
+
+            def __iter__(self_inner):
+                yield SimpleNamespace(type="response.output_text.delta", delta="OK")
+                raise TypeError("'NoneType' object is not iterable")
+
+            def get_final_response(self_inner):
+                raise AssertionError("final response should not be required")
+
+        mock_client = MagicMock()
+        mock_client.responses.stream.return_value = _StreamWithParserCrash()
+
+        response = agent._run_codex_stream({}, client=mock_client)
+
+        assert response.status == "completed"
+        assert response.output[0].content[0].text == "OK"
+        mock_client.responses.create.assert_not_called()
+
+    def test_codex_stream_typeerror_recovers_tool_call_from_collected_items(self):
+        from run_agent import AIAgent
+
+        agent = AIAgent(
+            api_key="test-key",
+            base_url="https://openrouter.ai/api/v1",
+            model="test/model",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+        )
+        agent.api_mode = "codex_responses"
+        agent._interrupt_requested = False
+
+        tool_item = SimpleNamespace(
+            type="function_call",
+            name="mcp_goldsand_get_goldsand_draft_information_context",
+            arguments='{"draft_id": 6182}',
+            call_id="call_1",
+        )
+
+        class _StreamWithParserCrash:
+            def __enter__(self_inner):
+                return self_inner
+
+            def __exit__(self_inner, *_args):
+                return False
+
+            def __iter__(self_inner):
+                yield SimpleNamespace(type="response.output_item.done", item=tool_item)
+                raise TypeError("'NoneType' object is not iterable")
+
+            def get_final_response(self_inner):
+                raise AssertionError("final response should not be required")
+
+        mock_client = MagicMock()
+        mock_client.responses.stream.return_value = _StreamWithParserCrash()
+
+        response = agent._run_codex_stream({}, client=mock_client)
+
+        assert response.status == "completed"
+        assert response.output == [tool_item]
+        mock_client.responses.create.assert_not_called()
+
     def test_codex_create_stream_fallback_refreshes_activity_on_every_event(self):
         from run_agent import AIAgent
 

@@ -25,6 +25,60 @@ from typing import Any, Dict, List
 logger = logging.getLogger(__name__)
 
 
+def _is_none_iterable_type_error(exc: TypeError) -> bool:
+    """Return true for the SDK stream parser bug seen on Codex Responses."""
+    text = str(exc)
+    return "NoneType" in text and "iterable" in text
+
+
+def _run_codex_non_streaming_fallback(agent, api_kwargs: dict, active_client: Any):
+    """Last-resort Codex Responses call when both streaming adapters fail locally."""
+    fallback_kwargs = dict(api_kwargs)
+    fallback_kwargs.pop("stream", None)
+    fallback_kwargs = agent._get_transport().preflight_kwargs(
+        fallback_kwargs,
+        allow_stream=False,
+    )
+    logger.warning(
+        "Codex Responses stream parser failed locally; retrying once without streaming. %s",
+        agent._client_log_context(),
+    )
+    return active_client.responses.create(**fallback_kwargs)
+
+
+def _codex_synthesized_response_from_stream_parts(
+    agent,
+    output_items: list,
+    text_parts: list,
+):
+    """Build a minimal Responses-shaped object from already received stream events."""
+    if output_items:
+        output = list(output_items)
+        output_text = "".join(text_parts).strip() if text_parts else ""
+    elif text_parts:
+        output_text = "".join(text_parts).strip()
+        if not output_text:
+            return None
+        output = [SimpleNamespace(
+            type="message",
+            role="assistant",
+            status="completed",
+            content=[SimpleNamespace(type="output_text", text=output_text)],
+        )]
+    else:
+        return None
+
+    return SimpleNamespace(
+        status="completed",
+        model=getattr(agent, "model", None),
+        output=output,
+        output_text=output_text,
+        usage=None,
+        error=None,
+        incomplete_details=None,
+    )
+
+
 def run_codex_app_server_turn(
     agent,
     *,
@@ -265,6 +319,28 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                             len(agent._codex_streamed_text_parts), len(assembled),
                         )
                 return final_response
+        except TypeError as exc:
+            if _is_none_iterable_type_error(exc):
+                recovered = _codex_synthesized_response_from_stream_parts(
+                    agent,
+                    collected_output_items,
+                    agent._codex_streamed_text_parts,
+                )
+                if recovered is not None:
+                    logger.warning(
+                        "Codex Responses stream parser raised TypeError after usable events; "
+                        "recovering from collected stream parts. %s error=%s",
+                        agent._client_log_context(),
+                        exc,
+                    )
+                    return recovered
+                logger.warning(
+                    "Codex Responses stream parser raised TypeError; falling back to create(stream=True). %s error=%s",
+                    agent._client_log_context(),
+                    exc,
+                )
+                return agent._run_codex_create_stream_fallback(api_kwargs, client=active_client)
+            raise
         except (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ConnectError, ConnectionError) as exc:
             if attempt < max_stream_retries:
                 logger.debug(
@@ -338,7 +414,12 @@ def run_codex_create_stream_fallback(agent, api_kwargs: dict, client: Any = None
     fallback_kwargs = dict(api_kwargs)
     fallback_kwargs["stream"] = True
     fallback_kwargs = agent._get_transport().preflight_kwargs(fallback_kwargs, allow_stream=True)
-    stream_or_response = active_client.responses.create(**fallback_kwargs)
+    try:
+        stream_or_response = active_client.responses.create(**fallback_kwargs)
+    except TypeError as exc:
+        if _is_none_iterable_type_error(exc):
+            return _run_codex_non_streaming_fallback(agent, api_kwargs, active_client)
+        raise
 
     # Compatibility shim for mocks or providers that still return a concrete response.
     if hasattr(stream_or_response, "output"):
@@ -427,6 +508,23 @@ def run_codex_create_stream_fallback(agent, api_kwargs: dict, client: Any = None
                             len(collected_text_deltas), len(assembled),
                         )
                 return terminal_response
+    except TypeError as exc:
+        if _is_none_iterable_type_error(exc):
+            recovered = _codex_synthesized_response_from_stream_parts(
+                agent,
+                collected_output_items,
+                collected_text_deltas,
+            )
+            if recovered is not None:
+                logger.warning(
+                    "Codex create(stream=True) parser raised TypeError after usable events; "
+                    "recovering from collected stream parts. %s error=%s",
+                    agent._client_log_context(),
+                    exc,
+                )
+                return recovered
+            return _run_codex_non_streaming_fallback(agent, api_kwargs, active_client)
+        raise
     finally:
         close_fn = getattr(stream_or_response, "close", None)
         if callable(close_fn):
